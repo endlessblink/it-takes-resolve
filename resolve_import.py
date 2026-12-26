@@ -44,27 +44,38 @@ def transcode_to_prores(input_path, output_path):
     """Transcode video to Apple ProRes 422 HQ + PCM 16-bit audio in a MOV container."""
     print(f"Transcoding: {input_path} -> {output_path}")
     
-    # Check if ffmpeg is available
-    if not shutil.which("ffmpeg"):
-        print("Error: ffmpeg command not found. Please install ffmpeg.", file=sys.stderr)
+    # ffmpeg-safe, when installed, caps ffmpeg's memory so a render cannot take the machine down.
+    # RESOLVE_FFMPEG names the program; the default is ffmpeg-safe when it is installed, else ffmpeg.
+    ffmpeg = os.environ.get("RESOLVE_FFMPEG") or shutil.which("ffmpeg-safe") or os.path.expanduser("~/.local/bin/ffmpeg-safe")
+    if not shutil.which(ffmpeg) and not os.access(ffmpeg, os.X_OK):
+        ffmpeg = "ffmpeg"
+    if not shutil.which(ffmpeg) and not os.access(ffmpeg, os.X_OK):
+        print("Error: neither ffmpeg-safe nor ffmpeg was found. Please install ffmpeg.", file=sys.stderr)
         return False
+
+    # Written under a temporary name, so a half-made file never looks finished.
+    partial_path = output_path + ".part"
 
     # FFmpeg command for ProRes 422 HQ and PCM 16-bit audio
     cmd = [
-        "ffmpeg", "-y",
+        ffmpeg, "-y", "-nostdin",
         "-i", input_path,
         "-c:v", "prores_ks",
         "-profile:v", "3",      # Profile 3 is ProRes HQ
         "-c:a", "pcm_s16le",    # PCM 16-bit Little Endian (extremely compatible with Resolve Linux)
-        output_path
+        "-f", "mov", partial_path
     ]
     
     try:
         process = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if process.returncode != 0:
-            print(f"FFmpeg failed with return code {process.returncode}", file=sys.stderr)
             print(f"FFmpeg Stderr:\n{process.stderr}", file=sys.stderr)
+            if os.path.exists(partial_path):
+                os.remove(partial_path)
+            last = [line for line in process.stderr.splitlines() if line.strip()][-1:]
+            print(f"FFmpeg failed with return code {process.returncode}: {''.join(last)}", file=sys.stderr)
             return False
+        os.replace(partial_path, output_path)
         print("Transcoding completed successfully.")
         return True
     except Exception as e:
@@ -91,23 +102,24 @@ def get_or_create_bin_path(media_pool, parent_folder, path_str):
         
     return current_folder
 
-def import_into_resolve(file_path, bin_name, open_page=None):
+class ResolveUnavailable(Exception):
+    """Resolve is closed or has no project open: nothing is wrong with the file, try again later."""
+
+
+def import_into_resolve(file_path, bin_name, open_page=None, background=False):
     """Import the given file path into DaVinci Resolve, focusing the folder and selecting the clip."""
     if not dvr:
-        print("Warning: Resolve scripting module not loaded. Is Resolve installed correctly?", file=sys.stderr)
-        return False
+        raise ResolveUnavailable("Resolve scripting module not loaded. Is Resolve installed correctly?")
 
     print("Connecting to DaVinci Resolve...")
     resolve = dvr.scriptapp("Resolve")
     if not resolve:
-        print("Warning: Could not connect to DaVinci Resolve. Make sure Resolve Studio is open and running.", file=sys.stderr)
-        return False
+        raise ResolveUnavailable("DaVinci Resolve is not open.")
 
     project_manager = resolve.GetProjectManager()
     project = project_manager.GetCurrentProject()
     if not project:
-        print("Warning: No active project found in DaVinci Resolve. Please open a project first.", file=sys.stderr)
-        return False
+        raise ResolveUnavailable("No project is open in DaVinci Resolve.")
 
     # Optional UI page focus
     if open_page:
@@ -119,22 +131,35 @@ def import_into_resolve(file_path, bin_name, open_page=None):
     # Get or create target folder structure
     target_folder = get_or_create_bin_path(media_pool, root_folder, bin_name)
     
-    # Focus the target folder in the Media Pool UI
+    # ImportMedia puts clips in the current folder. In the background, go back to the user's folder after.
+    previous_folder = media_pool.GetCurrentFolder() if background else None
     media_pool.SetCurrentFolder(target_folder)
     
     # Import clip (requires absolute path)
     abs_path = os.path.abspath(file_path)
     print(f"Importing {abs_path} to folder '{bin_name}'...")
     imported_clips = media_pool.ImportMedia([abs_path])
+    if previous_folder:
+        media_pool.SetCurrentFolder(previous_folder)
     
     if imported_clips and len(imported_clips) > 0:
         print(f"Imported successfully: {imported_clips[0].GetName()}")
-        # Highlight and select the newly imported clip in the UI
-        media_pool.SetSelectedClip(imported_clips[0])
+        if not background:
+            # Highlight and select the newly imported clip in the UI
+            media_pool.SetSelectedClip(imported_clips[0])
         return True
     else:
         print("Error: Resolve media import returned empty. File format might be corrupted.", file=sys.stderr)
         return False
+
+def run_import(path, args, background=False):
+    """Exit code: 0 imported, 2 import failed, 3 Resolve is closed or has no project open."""
+    try:
+        return 0 if import_into_resolve(path, args.bin, args.open_page, background) else 2
+    except ResolveUnavailable as e:
+        print(e, file=sys.stderr)
+        return 3
+
 
 def main():
     parser = argparse.ArgumentParser(description="Download, transcode (ProRes + PCM), and import video into DaVinci Resolve Studio.")
@@ -144,8 +169,19 @@ def main():
     parser.add_argument("--open-page", choices=["media", "cut", "edit", "fusion", "color", "fairlight", "deliver"], 
                         help="DaVinci Resolve page to open and display")
     
+    step = parser.add_mutually_exclusive_group()
+    step.add_argument("--convert-only", action="store_true", help="Only convert to ProRes, do not import")
+    step.add_argument("--import-only", action="store_true",
+                      help="Import SOURCE as it is, without converting, and leave the user's open folder as it was")
+
     args = parser.parse_args()
-    
+
+    if args.import_only:
+        if not os.path.exists(args.source):
+            print(f"Error: Source file does not exist: {args.source}", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(run_import(args.source, args, background=True))
+
     os.makedirs(args.outdir, exist_ok=True)
     
     source = args.source
@@ -183,11 +219,15 @@ def main():
     if is_url and os.path.exists(raw_local_path):
         os.remove(raw_local_path)
         
+    if args.convert_only:
+        return
+
     # 4. Import to Resolve
-    success = import_into_resolve(output_mov_path, args.bin, args.open_page)
-    if not success:
+    code = run_import(output_mov_path, args)
+    if code:
         print(f"\nSaved transcoded file at: {os.path.abspath(output_mov_path)}")
-        print("Note: Resolve import skipped or failed, but video transcode succeeded.", file=sys.stderr)
-        
+    sys.exit(code)
+
+
 if __name__ == "__main__":
     main()

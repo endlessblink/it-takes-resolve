@@ -61,7 +61,7 @@ The agent-facing API bridge. It accepts subcommands from the terminal and always
 A utility script that takes local file paths or URLs, automatically transcodes raw video/audio to Apple ProRes 422 HQ with compatible PCM 16-bit audio (essential for Linux compatibility), creates bins in Resolve, and imports the media directly.
 
 ### 5. `resolve_watch_daemon.py`
-A background directory monitoring daemon. When new render outputs (`.mp4`, `.webm`, `.mkv`) are generated in your directories, it transcodes them and auto-imports them to Resolve.
+Watches one folder and its subfolders. Every new video (`.mp4`, `.webm`, `.mkv`, `.mov`) is converted once to ProRes in a hidden `.resolve` folder inside it, then imported into the open project. If Resolve is closed, the converted file waits. A broken file is tried 5 times with growing pauses, then left alone until it changes.
 
 ---
 
@@ -150,8 +150,11 @@ python3 resolve_agent_api.py add-clip --clip-name "D0_05_ots_C_jane_cu_v4.mov" -
 ### Step 3: Run the Watcher Daemon
 To automatically transcode and pull generated clips/renders into Resolve as you work:
 ```bash
-python3 resolve_watch_daemon.py --watch-dir /path/to/renders/ --bin "Imports/Shots" --open-page edit
+python3 resolve_watch_daemon.py --watch-dir /path/to/renders/ --bin "Imports/Shots"
 ```
+The folder must exist: the watcher never creates it, so an unmounted drive is not mistaken for an empty one. Videos already in the folder on the first run are left alone (`--import-existing` changes that). ProRes files are large, so 30 GB of disk is always kept free (`--min-free-gb`). Add `--open-page edit` to jump to a page on every import.
+
+Tests (stand-in Resolve, real ffmpeg): `python3 -m unittest discover -s tests`
 
 ---
 
